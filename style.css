@@ -1,0 +1,130 @@
+/* ============================================================
+   «Кинематографичный дождь на стекле ночью»
+   Только тёмная тема. Вся графика — в canvas, CSS отвечает
+   за кадр: полосы, виньетку, запотевание и подпись.
+   ============================================================ */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #02030a;
+  font-family: "Courier New", ui-monospace, monospace;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #02030a;
+}
+
+#rain {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  /* лёгкое «дыхание» стекла */
+  animation: glassBreath 10s linear infinite;
+}
+
+@keyframes glassBreath {
+  0%   { filter: brightness(1)     saturate(1); }
+  50%  { filter: brightness(1.035) saturate(1.06); }
+  100% { filter: brightness(1)     saturate(1); }
+}
+
+/* ---------- кинематографичные полосы ---------- */
+.bar {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 5.5vh;
+  background: #000;
+  z-index: 4;
+  pointer-events: none;
+}
+.bar-top    { top: 0; }
+.bar-bottom { bottom: 0; }
+
+/* ---------- виньетка ---------- */
+.vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 50% 45%,
+      rgba(0, 0, 0, 0) 38%,
+      rgba(0, 0, 0, 0.42) 74%,
+      rgba(0, 0, 0, 0.78) 100%);
+}
+
+/* ---------- запотевание / блик стекла ---------- */
+.sheen {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  opacity: 0.5;
+  background:
+    linear-gradient(115deg,
+      rgba(190, 225, 255, 0.055) 0%,
+      rgba(190, 225, 255, 0) 26%,
+      rgba(190, 225, 255, 0) 62%,
+      rgba(190, 225, 255, 0.045) 100%);
+  mix-blend-mode: screen;
+}
+
+/* ---------- подпись ---------- */
+.caption {
+  position: absolute;
+  left: 50%;
+  bottom: calc(5.5vh + 18px);
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  text-align: center;
+  padding: 10px 18px;
+  border-radius: 10px;
+  background: rgba(4, 10, 18, 0.42);
+  border: 1px solid rgba(120, 200, 255, 0.18);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: captionFade 10s ease-in-out infinite;
+}
+
+.cap-title {
+  font-size: clamp(15px, 3.4vw, 22px);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #d8ecff;
+  text-shadow: 0 0 14px rgba(120, 190, 255, 0.65), 0 0 34px rgba(60, 130, 220, 0.35);
+}
+
+.cap-sub {
+  font-size: clamp(9px, 2.2vw, 11px);
+  letter-spacing: 0.18em;
+  color: rgba(150, 196, 230, 0.7);
+}
+
+@keyframes captionFade {
+  0%   { opacity: 0.55; }
+  22%  { opacity: 0.95; }
+  50%  { opacity: 0.7; }
+  78%  { opacity: 1; }
+  100% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #rain { animation: none; }
+  .caption { animation: none; }
+}
