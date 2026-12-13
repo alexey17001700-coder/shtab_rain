@@ -1,474 +1,633 @@
-'use strict';
+/* ============================================================
+   «Кинематографичный дождь на стекле ночью» — v3 / Senior
+   Чистый Canvas 2D. Никаких библиотек, видео и внешних картинок.
+   Всё рисуется кодом. Цикл: 10.000 c. Анимация на delta time.
 
-/* =========================================================================
-   «Кинематографичный дождь на стекле ночью»
-   Чистый Canvas 2D + requestAnimationFrame.
-   Без видеофайлов, без внешних картинок, без библиотек.
+   Слои (снизу вверх):
+     1. Ночной город за стеклом — процедурные силуэты + огни окон,
+        генерируется ОДИН раз в offscreen canvas и размывается
+        каскадом уменьшений (эффект расфокуса / боке).
+     2. Дождь в воздухе — косые штрихи, наклон = вектор ветра.
+     3. Капли на стекле — линзы с преломлением, следами и слиянием.
+     4. Вспышка молнии — освещает город, даёт блики на каплях.
+     5. Пост-обработка — film grain + виньетка.
+   ============================================================ */
 
-   ИДЕАЛЬНЫЙ ЦИКЛ 10 СЕКУНД:
-   любая величина в кадре — функция от (t mod LOOP), поэтому кадр на 10.000s
-   повторяет кадр на 0.000s точь-в-точь. Признак замкнутости: все периоды
-   движения (T капель = 5 или 10, фаза боке = 10, расписание молний = 10)
-   делят 10 нацело.
-   ========================================================================= */
+(function () {
+  "use strict";
 
-var LOOP = 10;                     // период зацикливания, секунд
-var TAU = Math.PI * 2;
+  var TAU = Math.PI * 2;
+  var LOOP = 10;                 // длина идеального цикла, секунд
 
-var canvas = document.getElementById('rain');
-var ctx = canvas.getContext('2d', { alpha: false });
+  var canvas = document.getElementById("rain");
+  if (!canvas) { return; }
+  var ctx = canvas.getContext("2d", { alpha: false });
 
-var W = 1, H = 1, DPR = 1;
-var city = null;                   // предрассчитанный фон (боке ночного города)
-var drops = [];                    // стекающие капли
-var beads = [];                    // неподвижные капли-«бусины» на стекле
-var strikes = [];                  // расписание вспышек молний
-var resizeTimer = 0;
-var startTime = 0;
+  var W = 0, H = 0, DPR = 1;
 
-/* ------------------------- детерминированный PRNG ------------------------ */
-function mulberry32(seed) {
-  var a = seed >>> 0;
-  return function () {
-    a = (a + 0x6D2B79F5) >>> 0;
-    var t = a;
-    t = Math.imul(t ^ (t >>> 15), 1 | t);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/* ============================= ФИЗИКА КАПЛИ ==============================
-   Фаза капли u (0..1) — доля пройденного пути по стеклу:
-       u(t) = ((t / T) + phase) mod 1
-
-   Вертикаль — ускоренное стекание с сопротивлением (степенной закон):
-       y(u) = -r + u^gamma * (H + 2r)          gamma = 1.8 .. 3.7
-
-   Скорость — производная y по времени (нужна для сплющивания капли):
-       v(u) = gamma * u^(gamma-1) * (H + 2r) / T
-
-   Горизонталь — «петляние» по микронеровностям стекла (синусоида):
-       x(u) = x0 + A * sin(2*PI*k*u + phi)
-
-   Слияние капель — закон сохранения площади (масса при постоянной плотности):
-       r_new = sqrt(r1^2 + k * r2^2),   k = 1 - dist/(r1+r2) — степень перекрытия
-   ========================================================================= */
-
-function dropPhase(d, tm) {
-  return ((tm / d.T + d.phase) % 1 + 1) % 1;
-}
-
-function posAt(d, u) {
-  var uu = u < 0 ? 0 : (u > 1 ? 1 : u);
-  var y = -d.r + Math.pow(uu, d.gamma) * (H + 2 * d.r);
-  var x = d.x0 + Math.sin(TAU * d.k * uu + d.phi) * d.amp;
-  return { x: x, y: y };
-}
-
-function speedAt(d, u) {
-  var uu = u < 0.002 ? 0.002 : u;
-  return d.gamma * Math.pow(uu, d.gamma - 1) * (H + 2 * d.r) / d.T;
-}
-
-/* ============================ ФОН: БОКЕ ГОРОДА ===========================
-   Генерируется ОДИН раз в offscreen-canvas: размытые пятна света
-   (radial-gradient + canvas filter blur), ядрышки ламп, отблески на асфальте
-   и царапины стекла. В кадре только сдвигается на пару пикселей (параллакс),
-   поэтому рендер дешёвый.
-   ========================================================================= */
-
-function buildCity() {
-  var cw = Math.max(2, Math.round(W));
-  var ch = Math.max(2, Math.round(H));
-  city = document.createElement('canvas');
-  city.width = cw;
-  city.height = ch;
-  var c = city.getContext('2d');
-  var rnd = mulberry32(20260101);
-
-  var g = c.createLinearGradient(0, 0, 0, ch);
-  g.addColorStop(0.00, '#04060d');
-  g.addColorStop(0.42, '#08101e');
-  g.addColorStop(0.72, '#050a14');
-  g.addColorStop(1.00, '#02030a');
-  c.fillStyle = g;
-  c.fillRect(0, 0, cw, ch);
-
-  var palette = [
-    '255,178,80',   // натриевый фонарь
-    '255,96,132',   // розовый неон
-    '92,190,255',   // холодный лёд
-    '68,255,196',   // бирюза
-    '255,222,130',  // тёплая лампа
-    '186,120,255',  // фиолет
-    '120,255,140'   // витрина
-  ];
-
-  var i, col, x, y, rad, a, rg;
-
-  /* 1. крупные расфокусированные пятна боке */
-  try { c.filter = 'blur(22px)'; } catch (e) { /* старый браузер — градиенты и так мягкие */ }
-  var blobs = Math.round((cw * ch) / 19000);
-  if (blobs < 24) blobs = 24;
-  if (blobs > 260) blobs = 260;
-  for (i = 0; i < blobs; i++) {
-    col = palette[Math.floor(rnd() * palette.length)];
-    x = rnd() * cw;
-    y = ch * (0.20 + rnd() * 0.80);
-    rad = 14 + Math.pow(rnd(), 2) * 150;
-    a = 0.16 + rnd() * 0.50;
-    rg = c.createRadialGradient(x, y, 0, x, y, rad);
-    rg.addColorStop(0, 'rgba(' + col + ',' + a.toFixed(3) + ')');
-    rg.addColorStop(0.55, 'rgba(' + col + ',' + (a * 0.34).toFixed(3) + ')');
-    rg.addColorStop(1, 'rgba(' + col + ',0)');
-    c.fillStyle = rg;
-    c.beginPath();
-    c.arc(x, y, rad, 0, TAU);
-    c.fill();
+  /* ---------------------------------------------------------
+     Детерминированный ГПСЧ — картинка одинакова при каждом
+     запуске и, главное, воспроизводима между кадрами цикла.
+     --------------------------------------------------------- */
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
   }
+  var rng = mulberry32(20261213);
+  function rnd(a, b) { return a + (b - a) * rng(); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
-  /* 2. ядрышки самих ламп */
-  try { c.filter = 'blur(6px)'; } catch (e) {}
-  var cores = Math.round(blobs * 1.7);
-  for (i = 0; i < cores; i++) {
-    col = palette[Math.floor(rnd() * palette.length)];
-    x = rnd() * cw;
-    y = ch * (0.24 + rnd() * 0.76);
-    rad = 2 + rnd() * 9;
-    c.fillStyle = 'rgba(' + col + ',' + (0.26 + rnd() * 0.50).toFixed(3) + ')';
-    c.beginPath();
-    c.arc(x, y, rad, 0, TAU);
-    c.fill();
-  }
+  /* Поддержка ctx.filter (в части браузеров отсутствует) */
+  var FILTER_OK = (function () {
+    try {
+      var c = document.createElement("canvas").getContext("2d");
+      c.filter = "blur(1px)";
+      return c.filter === "blur(1px)";
+    } catch (e) { return false; }
+  })();
 
-  /* 3. вертикальные отблески мокрого асфальта */
-  try { c.filter = 'blur(10px)'; } catch (e) {}
-  for (i = 0; i < 16; i++) {
-    col = palette[Math.floor(rnd() * palette.length)];
-    x = rnd() * cw;
-    y = ch * (0.70 + rnd() * 0.28);
-    var w = 3 + rnd() * 11;
-    var h = 40 + rnd() * 210;
-    var lg = c.createLinearGradient(0, y, 0, y + h);
-    lg.addColorStop(0, 'rgba(' + col + ',0.28)');
-    lg.addColorStop(1, 'rgba(' + col + ',0)');
-    c.fillStyle = lg;
-    c.fillRect(x, y, w, h);
-  }
-  try { c.filter = 'none'; } catch (e) {}
+  /* ---------- offscreen-слои ---------- */
+  var cityRaw = document.createElement("canvas");   // резкий город
+  var cityBlur = document.createElement("canvas");  // размытый город (боке)
+  var cityPad = 150;
+  var cityW = 0, cityH = 0;
+  var cityX = 0, cityY = 0;                         // где cityBlur лежит на экране
 
-  /* 4. царапины на стекле */
-  c.globalAlpha = 0.05;
-  c.strokeStyle = '#cfe9ff';
-  c.lineWidth = 0.6;
-  for (i = 0; i < 44; i++) {
-    var x1 = rnd() * cw;
-    var y1 = rnd() * ch;
-    var ang = rnd() * Math.PI;
-    var len = 40 + rnd() * 260;
-    c.beginPath();
-    c.moveTo(x1, y1);
-    c.lineTo(x1 + Math.cos(ang) * len, y1 + Math.sin(ang) * len);
-    c.stroke();
-  }
-  c.globalAlpha = 1;
-}
+  var grainTiles = [];
+  var grainPatterns = [];
 
-/* ============================ ГЕНЕРАЦИЯ КАПЕЛЬ ===========================
-   Все капли создаются с фиксированным seed -> одна и та же картина при каждом
-   запуске. Периоды T строго 5 или 10 секунд, чтобы цикл был замкнут.
-   ========================================================================= */
+  var beads = [];
+  var airLines = [];
 
-function buildDrops() {
-  var rnd = mulberry32(424242);
-  var area = W * H;
-  var slideCount = Math.round(area / 21000);
-  if (slideCount < 30) slideCount = 30;
-  if (slideCount > 150) slideCount = 150;
+  var flashGrad = null;
+  var vignetteGrad = null;
 
-  drops = [];
-  var i;
-  for (i = 0; i < slideCount; i++) {
-    var r = 1.3 + Math.pow(rnd(), 1.8) * 5.4;
-    var slow = rnd() < 0.35;
-    drops.push({
-      x0: rnd() * W,
-      r: r,
-      T: slow ? LOOP : (rnd() < 0.45 ? 5 : LOOP),
-      phase: rnd(),
-      gamma: slow ? 3.1 + rnd() * 0.6 : 1.8 + rnd() * 0.6,
-      amp: 2 + rnd() * 15,
-      k: 1 + Math.floor(rnd() * 3),
-      phi: rnd() * TAU,
-      alpha: 0.50 + rnd() * 0.45,
-      _x: 0, _y: 0, _u: 0, _v: 0, _k: 1, _absorb: 1
-    });
-  }
+  /* =========================================================
+     1. ГОРОД: процедурная генерация + однократное размытие
+     ========================================================= */
 
-  /* сидящие капли-бусины: дрожат на месте, оставляя короткий мокрый след */
-  var beadCount = Math.round(slideCount * 0.55);
-  beads = [];
-  for (i = 0; i < beadCount; i++) {
-    beads.push({
-      x: rnd() * W,
-      y: rnd() * H,
-      r: 0.9 + Math.pow(rnd(), 2) * 3.4,
-      ph: rnd() * TAU,
-      alpha: 0.32 + rnd() * 0.50
-    });
-  }
-
-  /* расписание молний — внутри цикла, значит повторяется каждые 10 секунд */
-  var s = mulberry32(909);
-  var times = [2.35, 6.10, 8.45];
-  strikes = [];
-  for (i = 0; i < times.length; i++) {
-    strikes.push({
-      t0: times[i] + s() * 0.25,
-      amp: 0.55 + s() * 0.45,
-      ph: s() * TAU,
-      decay: 2.6 + s() * 3.2
-    });
-  }
-}
-
-/* ============================== МОЛНИЯ ====================================
-   Яркость вспышки — сумма двух затухающих экспонент (двойной разряд):
-       I(dt) = amp * max( exp(-dt*3*decay), 0.85*exp(-(dt-0.09)*5*decay) )
-               * (0.6 + 0.4*sin(dt*90 + phase))
-   ========================================================================= */
-
-function lightning(tm) {
-  var best = 0;
-  for (var i = 0; i < strikes.length; i++) {
-    var s = strikes[i];
-    var dt = tm - s.t0;
-    if (dt >= 0 && dt < 0.45) {
-      var e1 = Math.exp(-dt * s.decay * 3.0);
-      var e2 = dt > 0.09 ? Math.exp(-(dt - 0.09) * s.decay * 5.0) * 0.85 : 0;
-      var flick = 0.6 + 0.4 * Math.sin(dt * 90 + s.ph);
-      var val = s.amp * Math.max(e1, e2) * flick;
-      if (val > best) best = val;
+  /* Каскадное уменьшение->увеличение = расфокус.
+     Работает в любом браузере, не зависит от ctx.filter. */
+  function softBlur(src, dst, steps) {
+    var cur = src;
+    for (var i = 0; i < steps.length; i++) {
+      var w = Math.max(1, Math.round(cur.width / steps[i]));
+      var h = Math.max(1, Math.round(cur.height / steps[i]));
+      var tmp = document.createElement("canvas");
+      tmp.width = w; tmp.height = h;
+      var tc = tmp.getContext("2d");
+      tc.imageSmoothingEnabled = true;
+      if ("imageSmoothingQuality" in tc) { tc.imageSmoothingQuality = "high"; }
+      tc.drawImage(cur, 0, 0, w, h);
+      cur = tmp;
     }
-  }
-  if (best < 0) best = 0;
-  if (best > 1) best = 1;
-  return best;
-}
-
-/* ============================== РИСОВАНИЕ ================================ */
-
-function drawBeads(tm, flash) {
-  for (var i = 0; i < beads.length; i++) {
-    var b = beads[i];
-    var x = b.x + Math.sin(tm / 5 * TAU + b.ph) * 0.9;
-    var y = b.y + Math.cos(tm / 10 * TAU + b.ph) * 0.6;
-    var glow = 0.75 + 0.25 * Math.sin(tm / 5 * TAU + b.ph * 1.7);
-
-    /* короткий мокрый след над каплей */
-    var tg = ctx.createLinearGradient(x, y - b.r * 7, x, y);
-    tg.addColorStop(0, 'rgba(150,195,235,0)');
-    tg.addColorStop(1, 'rgba(150,195,235,' + (0.14 * b.alpha).toFixed(3) + ')');
-    ctx.strokeStyle = tg;
-    ctx.lineWidth = Math.max(0.7, b.r * 0.55);
-    ctx.beginPath();
-    ctx.moveTo(x, y - b.r * 7);
-    ctx.lineTo(x, y - b.r * 0.5);
-    ctx.stroke();
-
-    var rg = ctx.createRadialGradient(x - b.r * 0.35, y - b.r * 0.45, b.r * 0.1, x, y, b.r * 1.35);
-    rg.addColorStop(0, 'rgba(240,252,255,' + (0.92 * b.alpha * glow).toFixed(3) + ')');
-    rg.addColorStop(0.45, 'rgba(160,205,240,' + (0.42 * b.alpha * glow).toFixed(3) + ')');
-    rg.addColorStop(1, 'rgba(70,120,180,0)');
-    ctx.fillStyle = rg;
-    ctx.beginPath();
-    ctx.ellipse(x, y, b.r, b.r * 1.08, 0, 0, TAU);
-    ctx.fill();
-
-    ctx.fillStyle = 'rgba(255,255,255,' + (0.5 * b.alpha * (0.4 + 0.6 * flash)).toFixed(3) + ')';
-    ctx.beginPath();
-    ctx.ellipse(x - b.r * 0.34, y - b.r * 0.42, b.r * 0.26, b.r * 0.20, 0, 0, TAU);
-    ctx.fill();
-  }
-}
-
-function drawTrail(d) {
-  if (d._u < 0.008) return;
-  var steps = 11;
-  var span = Math.min(d._u, 0.16);
-  var prev = posAt(d, d._u);
-  for (var s = 1; s <= steps; s++) {
-    var uu = d._u - span * (s / steps);
-    if (uu <= 0) break;
-    var p = posAt(d, uu);
-    var fade = 1 - s / steps;
-    ctx.strokeStyle = 'rgba(168,205,238,' + (0.17 * fade * d.alpha).toFixed(3) + ')';
-    ctx.lineWidth = Math.max(0.6, d.r * (0.22 + 0.58 * fade));
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(prev.x, prev.y);
-    ctx.lineTo(p.x, p.y);
-    ctx.stroke();
-    prev = p;
-  }
-}
-
-function drawBody(d, flash) {
-  var a = d.alpha * d._absorb;
-  if (a < 0.02) return;
-
-  var r = d.r * (1 + d._k * 0.55);
-  var sq = d._v / 700;
-  if (sq > 0.42) sq = 0.42;
-  var rx = r * (1 - sq * 0.45);
-  var ry = r * (1 + sq);
-  var x = d._x;
-  var y = d._y;
-
-  var rg = ctx.createRadialGradient(x - rx * 0.4, y - ry * 0.5, rx * 0.1, x, y, Math.max(rx, ry) * 1.3);
-  rg.addColorStop(0, 'rgba(236,250,255,' + (0.94 * a).toFixed(3) + ')');
-  rg.addColorStop(0.40, 'rgba(162,206,240,' + (0.44 * a).toFixed(3) + ')');
-  rg.addColorStop(0.82, 'rgba(92,142,202,' + (0.12 * a).toFixed(3) + ')');
-  rg.addColorStop(1, 'rgba(60,100,160,0)');
-  ctx.fillStyle = rg;
-  ctx.beginPath();
-  ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
-  ctx.fill();
-
-  ctx.fillStyle = 'rgba(255,255,255,' + (0.55 * a * (0.45 + 0.55 * flash)).toFixed(3) + ')';
-  ctx.beginPath();
-  ctx.ellipse(x - rx * 0.35, y - ry * 0.45, rx * 0.28, ry * 0.22, 0, 0, TAU);
-  ctx.fill();
-}
-
-function drawSliding(flash) {
-  var i, j, d, dx, dy, dist, rr, k;
-
-  /* 1. позиции и скорости */
-  for (i = 0; i < drops.length; i++) {
-    d = drops[i];
-    d._u = dropPhase(d, _tm);
-    var p = posAt(d, d._u);
-    d._x = p.x;
-    d._y = p.y;
-    d._v = speedAt(d, d._u);
-    d._k = 1;
-    d._absorb = 1;
+    dst.width = src.width;
+    dst.height = src.height;
+    var dc = dst.getContext("2d");
+    dc.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in dc) { dc.imageSmoothingQuality = "high"; }
+    dc.clearRect(0, 0, dst.width, dst.height);
+    if (FILTER_OK) { dc.filter = "blur(2px)"; }
+    dc.drawImage(cur, 0, 0, dst.width, dst.height);
+    if (FILTER_OK) { dc.filter = "none"; }
   }
 
-  /* 2. слияние: при перекрытии меньшая капля впитывается в большую */
-  for (i = 0; i < drops.length; i++) {
-    var a = drops[i];
-    for (j = i + 1; j < drops.length; j++) {
-      var b = drops[j];
-      dx = a._x - b._x;
-      dy = a._y - b._y;
-      dist = Math.sqrt(dx * dx + dy * dy);
-      rr = a.r + b.r;
-      if (dist < rr && dist > 0.001) {
-        k = 1 - dist / rr;
-        if (a.r >= b.r) {
-          if (k > a._k) a._k = k;
-          if (1 - k < b._absorb) b._absorb = 1 - k;
-        } else {
-          if (k > b._k) b._k = k;
-          if (1 - k < a._absorb) a._absorb = 1 - k;
+  function buildCity() {
+    cityW = Math.ceil(W + cityPad * 2);
+    cityH = Math.ceil(H + cityPad * 2);
+
+    cityRaw.width = cityW;
+    cityRaw.height = cityH;
+    var c = cityRaw.getContext("2d");
+
+    /* небо: холодный градиент ночи */
+    var sky = c.createLinearGradient(0, 0, 0, cityH);
+    sky.addColorStop(0, "#04060f");
+    sky.addColorStop(0.40, "#080c18");
+    sky.addColorStop(0.70, "#0b1020");
+    sky.addColorStop(1, "#06090f");
+    c.fillStyle = sky;
+    c.fillRect(0, 0, cityW, cityH);
+
+    /* городское свечение / смог над крышами */
+    var smog = c.createRadialGradient(
+      cityW * 0.5, cityH * 0.82, 0,
+      cityW * 0.5, cityH * 0.82, cityW * 0.62
+    );
+    smog.addColorStop(0, "rgba(30, 62, 118, 0.34)");
+    smog.addColorStop(0.45, "rgba(52, 34, 96, 0.20)");
+    smog.addColorStop(1, "rgba(0, 0, 0, 0)");
+    c.fillStyle = smog;
+    c.fillRect(0, 0, cityW, cityH);
+
+    /* три плана зданий: дальний -> ближний */
+    var layers = [
+      { base: 0.90, hMin: 0.16, hMax: 0.34, wMin: 22, wMax: 58,
+        body: "#080c18", top: "#0d1424", winP: 0.34, winA: 0.42 },
+      { base: 0.96, hMin: 0.20, hMax: 0.44, wMin: 30, wMax: 78,
+        body: "#05080f", top: "#0a1020", winP: 0.42, winA: 0.60 },
+      { base: 1.02, hMin: 0.26, hMax: 0.56, wMin: 40, wMax: 104,
+        body: "#02040a", top: "#070b14", winP: 0.50, winA: 0.82 }
+    ];
+
+    for (var li = 0; li < layers.length; li++) {
+      var L = layers[li];
+      var x = -rnd(10, 90);
+
+      while (x < cityW + 40) {
+        var bw = Math.round(rnd(L.wMin, L.wMax));
+        var bh = Math.round(cityH * rnd(L.hMin, L.hMax));
+        var top = Math.round(cityH * L.base - bh);
+
+        /* корпус здания */
+        var bg = c.createLinearGradient(x, top, x + bw, top + bh);
+        bg.addColorStop(0, L.body);
+        bg.addColorStop(0.55, L.top);
+        bg.addColorStop(1, L.body);
+        c.fillStyle = bg;
+        c.fillRect(x, top, bw, bh);
+
+        /* окна: сетка с вероятностью «горит свет» */
+        var cols = Math.max(1, Math.floor(bw / 13));
+        var rows = Math.max(1, Math.floor(bh / 16));
+        var gw = bw / cols, gh = bh / rows;
+
+        for (var cy = 0; cy < rows; cy++) {
+          for (var cx = 0; cx < cols; cx++) {
+            if (rng() > L.winP) { continue; }
+            var wx = x + cx * gw + gw * 0.28;
+            var wy = top + cy * gh + gh * 0.24;
+            var ww = Math.max(2, gw * 0.42);
+            var wh = Math.max(2, gh * 0.44);
+
+            var pick = rng();
+            var col;
+            if (pick < 0.62)      { col = "255, 214, 150"; }  /* тёплый */
+            else if (pick < 0.86) { col = "206, 230, 255"; }  /* белый */
+            else                  { col = "150, 226, 255"; }  /* циан  */
+
+            var a = L.winA * rnd(0.35, 1);
+            c.fillStyle = "rgba(" + col + "," + a.toFixed(3) + ")";
+            c.fillRect(wx, wy, ww, wh);
+          }
         }
+
+        /* изредка — антенна на крыше */
+        if (rng() < 0.16) {
+          c.fillStyle = "#0a0f1a";
+          var ax = x + bw * rnd(0.30, 0.70);
+          c.fillRect(ax, top - bh * 0.10, Math.max(1.5, bw * 0.02), bh * 0.10);
+        }
+
+        x += bw + rnd(2, 12);
       }
     }
+
+    /* яркие источники света — после размытия станут боке-кругами */
+    for (var i = 0; i < 26; i++) {
+      var gx = rnd(0, cityW);
+      var gy = rnd(cityH * 0.52, cityH * 0.98);
+      var gr = rnd(8, 26);
+      var hue = rng();
+      var gcol = hue < 0.55 ? "255, 196, 120"
+               : hue < 0.82 ? "140, 200, 255"
+               : "220, 140, 255";
+      var rg = c.createRadialGradient(gx, gy, 0, gx, gy, gr);
+      rg.addColorStop(0, "rgba(" + gcol + ",0.85)");
+      rg.addColorStop(0.35, "rgba(" + gcol + ",0.35)");
+      rg.addColorStop(1, "rgba(" + gcol + ",0)");
+      c.fillStyle = rg;
+      c.beginPath();
+      c.arc(gx, gy, gr, 0, TAU);
+      c.fill();
+    }
+
+    /* ОДИН раз при генерации — расфокус. В кадре уже не считаем. */
+    softBlur(cityRaw, cityBlur, [3, 3]);
   }
 
-  /* 3. мокрые следы (под каплями) */
-  for (i = 0; i < drops.length; i++) drawTrail(drops[i]);
-
-  /* 4. тела капель */
-  for (i = 0; i < drops.length; i++) drawBody(drops[i], flash);
-}
-
-/* ============================== КАДР ===================================== */
-
-var _tm = 0;
-
-function render(t) {
-  _tm = ((t % LOOP) + LOOP) % LOOP;                 // время внутри цикла
-  var phase = _tm / LOOP;
-  var flash = lightning(_tm);
-
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  ctx.globalCompositeOperation = 'source-over';
-
-  ctx.fillStyle = '#02030a';
-  ctx.fillRect(0, 0, W, H);
-
-  /* фон с параллаксом (период 10s) */
-  if (city) {
-    var ox = Math.sin(phase * TAU) * 9;
-    var oy = Math.cos(phase * TAU) * 6;
-    var dw = W * 1.05;
-    var dh = H * 1.05;
-    ctx.drawImage(city, -(dw - W) / 2 + ox, -(dh - H) / 2 + oy, dw, dh);
+  /* =========================================================
+     ВЕТЕР И МОЛНИИ — чистые функции времени, период = LOOP
+     ========================================================= */
+  function windAt(t) {
+    /* два порыва, оба с периодом 10 с -> зациклено */
+    return 0.55 * Math.sin(TAU * t / LOOP) +
+           0.22 * Math.sin(TAU * 2 * t / LOOP + 1.1);
   }
 
-  /* подсветка фона молнией */
-  if (flash > 0.001) {
-    ctx.globalCompositeOperation = 'lighter';
-    var lg = ctx.createRadialGradient(W * 0.62, H * 0.08, 0, W * 0.62, H * 0.08, Math.max(W, H));
-    lg.addColorStop(0, 'rgba(198,220,255,' + (0.55 * flash).toFixed(3) + ')');
-    lg.addColorStop(0.45, 'rgba(120,160,255,' + (0.22 * flash).toFixed(3) + ')');
-    lg.addColorStop(1, 'rgba(40,70,140,0)');
+  function flashAt(t) {
+    /* три разряда внутри цикла; каждый — сумма двух затухающих
+       экспонент (основной удар + повторный), с мерцанием */
+    var starts = [1.35, 4.80, 7.90];
+    var sum = 0;
+    for (var i = 0; i < starts.length; i++) {
+      var dt = t - starts[i];
+      if (dt < 0) { continue; }
+      var a = Math.exp(-3.4 * dt);
+      var b = 0.85 * Math.exp(-6.0 * dt);
+      var flick = 0.62 + 0.38 * Math.abs(Math.sin(62 * dt));
+      sum += Math.max(a, b) * flick;
+    }
+    return Math.min(1, sum);
+  }
+
+  /* =========================================================
+     3. КАПЛИ: аналитическая траектория (u = фаза падения)
+     ========================================================= */
+  function buildBeads() {
+    beads.length = 0;
+    var n = Math.round(clamp((W * H) / 24000, 26, 64));
+    for (var i = 0; i < n; i++) {
+      beads.push({
+        x0: rnd(-20, W + 20),
+        r0: rnd(1.8, 6.8),
+        period: rng() < 0.5 ? 5 : 10,       /* 5 и 10 делят LOOP */
+        phase: rng(),
+        gamma: rnd(1.55, 3.2),              /* ускорение стекания */
+        wobA: rnd(1.2, 6.5),                /* петляние по стеклу */
+        wobK: rnd(1.0, 3.0),
+        wobP: rnd(0, TAU),
+        drift: rnd(12, 46)                  /* снос ветром */
+      });
+    }
+  }
+
+  /* Позиция капли для фазы u (0..1). Чистая функция -> цикл цел.
+     y(u) = -r + u^gamma * span        (медленный старт, разгон)
+     x(u) = x0 + A*sin(2pi*k*u+p) + drift*wind*u^1.25 */
+  function beadState(b, u, wind) {
+    var grow = 1 + 0.55 * Math.min(1, u * 1.35);
+    var r = b.r0 * grow;
+    var span = H + r * 2.6;
+    var y = -r + Math.pow(u, b.gamma) * span;
+    var wob = b.wobA * Math.sin(TAU * b.wobK * u + b.wobP);
+    var x = b.x0 + wob + b.drift * wind * Math.pow(u, 1.25);
+    var speed = b.gamma * Math.pow(u, b.gamma - 1) * span / b.period;
+    var off = (y < -r * 4) || (y > H + r * 4);
+    return { src: b, u: u, x: x, y: y, r: r, speed: speed, off: off, hidden: false };
+  }
+
+  function collectBeads(t, wind) {
+    var list = [];
+    var i, j;
+
+    for (i = 0; i < beads.length; i++) {
+      var b = beads[i];
+      var u = ((t / b.period) + b.phase) % 1;
+      list.push(beadState(b, u, wind));
+    }
+
+    /* Слияние капель с сохранением площади:
+       r_new = sqrt(r1^2 + k * r2^2),  k = 1 - dist/(r1+r2)
+       Позиции — чистые функции времени, значит и слияния
+       периодичны: на 10.000 c картинка та же, что на 0.000 c. */
+    for (i = 0; i < list.length; i++) {
+      var A = list[i];
+      if (A.hidden || A.off) { continue; }
+      for (j = i + 1; j < list.length; j++) {
+        var B = list[j];
+        if (B.hidden || B.off) { continue; }
+        var dx = A.x - B.x;
+        var dy = A.y - B.y;
+        var lim = (A.r + B.r) * 0.78;
+        var d2 = dx * dx + dy * dy;
+        if (d2 > lim * lim) { continue; }
+
+        var dist = Math.sqrt(d2);
+        var big = A.r >= B.r ? A : B;
+        var small = A.r >= B.r ? B : A;
+        var k = 1 - dist / (A.r + B.r + 0.001);
+        big.r = Math.sqrt(big.r * big.r + Math.max(0.15, k) * small.r * small.r);
+        small.hidden = true;   /* растворилась в большой */
+      }
+    }
+
+    list.sort(function (p, q) { return p.r - q.r; });   /* крупные — сверху */
+    return list;
+  }
+
+  /* =========================================================
+     2. ДОЖДЬ В ВОЗДУХЕ (за стеклом), наклон от ветра
+     ========================================================= */
+  function buildAirLines() {
+    airLines.length = 0;
+    var n = Math.round(clamp(W / 16, 30, 150));
+    for (var i = 0; i < n; i++) {
+      airLines.push({
+        x0: rnd(-90, W + 90),
+        len: rnd(10, 34),
+        period: rng() < 0.5 ? 2.5 : 5,   /* оба делят LOOP */
+        phase: rng(),
+        speedK: rnd(0.7, 1.4),
+        alpha: rnd(0.05, 0.16),
+        wide: rnd(0.6, 1.6)
+      });
+    }
+  }
+
+  function drawAirRain(t, wind) {
+    ctx.save();
+    ctx.lineCap = "round";
+    for (var i = 0; i < airLines.length; i++) {
+      var L = airLines[i];
+      var u = ((t / L.period) + L.phase) % 1;
+      var y = -60 + u * (H + 120);
+      var x = L.x0 + wind * 240 * (y / H);
+      var ex = x + wind * L.len * 1.9;
+      var ey = y + L.len * L.speedK;
+
+      ctx.strokeStyle = "rgba(190,220,255," + L.alpha.toFixed(3) + ")";
+      ctx.lineWidth = L.wide;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /* =========================================================
+     1-бис. ГОРОД НА ЭКРАНЕ + подсветка молнией
+     ========================================================= */
+  function drawCity(flash, panX, panY) {
+    cityX = -cityPad + panX;
+    cityY = -cityPad + panY;
+
+    ctx.drawImage(cityBlur, cityX, cityY);
+
+    if (flash > 0.001) {
+      /* молния освещает здания и зажигает окна сильнее */
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = Math.min(1, flash * 0.85);
+      ctx.drawImage(cityBlur, cityX, cityY);
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================
+     3-бис. СЛЕДЫ КАПЕЛЬ (мокрая дорожка над каплей)
+     ========================================================= */
+  function drawTrails(list, wind) {
+    ctx.save();
+    ctx.lineCap = "round";
+
+    for (var i = 0; i < list.length; i++) {
+      var st = list[i];
+      if (st.hidden || st.off || st.u < 0.06) { continue; }
+
+      var b = st.src;
+      var pts = [];
+      for (var s = 1; s <= 6; s++) {
+        var uu = st.u - s * 0.014;
+        if (uu <= 0) { break; }
+        pts.push(beadState(b, uu, wind));
+      }
+      if (pts.length < 2) { continue; }
+
+      /* тонкий след */
+      for (var p = 0; p < pts.length - 1; p++) {
+        var A = pts[p];
+        var B = pts[p + 1];
+        var fade = 1 - p / pts.length;
+        ctx.beginPath();
+        ctx.moveTo(A.x, A.y);
+        ctx.lineTo(B.x, B.y);
+        ctx.lineWidth = Math.max(0.7, st.r * 1.15 * fade);
+        ctx.strokeStyle = "rgba(176,208,240," + (0.10 * fade).toFixed(3) + ")";
+        ctx.stroke();
+      }
+
+      /* широкая размытая «мокрая полоса» */
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (var q = 1; q < pts.length; q++) { ctx.lineTo(pts[q].x, pts[q].y); }
+      ctx.strokeStyle = "rgba(140,180,220,0.045)";
+      ctx.lineWidth = Math.max(1.4, st.r * 2.6);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /* =========================================================
+     ПРЕЛОМЛЕНИЕ: капля = линза
+     Вырезаем кусок размытого города (окно sw = 2r/mag),
+     переворачиваем (scale(-1,-1)) и растягиваем на 2r.
+     ========================================================= */
+  function drawBead(st, flash) {
+    var x = st.x, y = st.y, r = st.r;
+    if (r < 0.6) { return; }
+
+    var stretch = clamp(st.speed / 1400, 0, 0.6);
+    var rx = r * (1 - stretch * 0.28);
+    var ry = r * (1 + stretch * 0.34);
+
+    var sx = x - cityX;
+    var sy = y - cityY;
+    var mag = 2.1;
+    var sw = (2 * rx) / mag;
+    var sh = (2 * ry) / mag;
+
+    /* тело линзы */
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
+    ctx.clip();
+    ctx.translate(x, y);
+    ctx.scale(-1, -1);   /* линза даёт обратное (перевёрнутое) изображение */
+    ctx.drawImage(cityBlur, sx - sw * 0.5, sy - sh * 0.5, sw, sh,
+                  -rx, -ry, rx * 2, ry * 2);
+    ctx.restore();
+
+    /* стеклянный объём + кромка */
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
+    var lg = ctx.createRadialGradient(
+      x - rx * 0.36, y - ry * 0.42, Math.max(0.4, r * 0.12),
+      x, y, Math.max(rx, ry) * 1.05
+    );
+    lg.addColorStop(0, "rgba(255,255,255," + (0.34 + flash * 0.42).toFixed(3) + ")");
+    lg.addColorStop(0.42, "rgba(196,224,255,0.10)");
+    lg.addColorStop(1, "rgba(90,140,210," + (0.05 + flash * 0.14).toFixed(3) + ")");
     ctx.fillStyle = lg;
-    ctx.fillRect(0, 0, W, H);
-    ctx.globalCompositeOperation = 'source-over';
+    ctx.fill();
+
+    ctx.lineWidth = Math.max(0.5, r * 0.16);
+    ctx.strokeStyle = "rgba(190,226,255," + (0.30 + flash * 0.45).toFixed(3) + ")";
+    ctx.stroke();
+    ctx.restore();
+
+    /* острый блик — при молнии вспыхивает */
+    if (r > 1.6) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x - rx * 0.34, y - ry * 0.40, Math.max(0.35, r * 0.17), 0, TAU);
+      ctx.fillStyle = "rgba(255,255,255," + (0.50 + flash * 0.50).toFixed(3) + ")";
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
-  /* капли */
-  drawBeads(_tm, flash);
-  drawSliding(flash);
+  /* =========================================================
+     5. ПОСТ-ОБРАБОТКА: film grain + виньетка
+     ========================================================= */
+  function buildGrain() {
+    grainTiles.length = 0;
+    grainPatterns.length = 0;
+    var size = 96;
 
-  /* дымка на стекле (постоянная, чтоб не рвать цикл) */
-  var mg = ctx.createRadialGradient(W * 0.5, H * 0.55, 0, W * 0.5, H * 0.55, Math.max(W, H) * 0.75);
-  mg.addColorStop(0, 'rgba(120,165,210,0.045)');
-  mg.addColorStop(1, 'rgba(120,165,210,0)');
-  ctx.fillStyle = mg;
-  ctx.fillRect(0, 0, W, H);
+    for (var i = 0; i < 4; i++) {
+      var cv = document.createElement("canvas");
+      cv.width = size;
+      cv.height = size;
+      var g = cv.getContext("2d");
+      var img = g.createImageData(size, size);
+      var d = img.data;
+      for (var p = 0; p < d.length; p += 4) {
+        var v = 128 + Math.round((rng() - 0.5) * 150);
+        d[p] = v; d[p + 1] = v; d[p + 2] = v; d[p + 3] = 46;
+      }
+      g.putImageData(img, 0, 0);
+      grainTiles.push(cv);
+    }
 
-  /* финальная вспышка поверх капель */
-  if (flash > 0.001) {
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.fillStyle = 'rgba(170,205,255,' + (0.16 * flash).toFixed(3) + ')';
-    ctx.fillRect(0, 0, W, H);
-    ctx.globalCompositeOperation = 'source-over';
+    for (var k = 0; k < grainTiles.length; k++) {
+      grainPatterns.push(ctx.createPattern(grainTiles[k], "repeat"));
+    }
   }
-}
 
-/* ============================== ЦИКЛ ===================================== */
+  function drawGrain(t) {
+    if (!grainPatterns.length) { return; }
 
-function frame(now) {
-  if (!startTime) startTime = now;
-  render((now - startTime) / 1000);
+    /* 40 «щелчков» зерна за цикл -> 10 c замыкается ровно (40 % 4 === 0) */
+    var idx = Math.floor((t / LOOP) * 40) % grainPatterns.length;
+
+    ctx.save();
+    ctx.globalCompositeOperation = "overlay";
+    ctx.globalAlpha = 0.55;
+    ctx.scale(2, 2);                     /* укрупняем зерно */
+    ctx.fillStyle = grainPatterns[idx];
+    ctx.fillRect(0, 0, W / 2, H / 2);
+    ctx.restore();
+  }
+
+  function drawVignette() {
+    if (!vignetteGrad) { return; }
+    ctx.save();
+    ctx.fillStyle = vignetteGrad;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  /* =========================================================
+     КАДР
+     ========================================================= */
+  function render(t) {
+    var wind = windAt(t);
+    var flash = flashAt(t);
+    var panX = 20 * Math.sin(TAU * t / LOOP);
+    var panY = 10 * Math.sin(TAU * 2 * t / LOOP + 0.7);
+
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+
+    /* 1. город за стеклом (уже размытый, 1 drawImage) */
+    drawCity(flash, panX, panY);
+
+    /* 2. дождь в воздухе */
+    drawAirRain(t, wind);
+
+    /* 3. капли на стекле: следы -> линзы */
+    var list = collectBeads(t, wind);
+    drawTrails(list, wind);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].hidden || list[i].off) { continue; }
+      drawBead(list[i], flash);
+    }
+
+    /* 4. вспышка по стеклу */
+    if (flash > 0.001 && flashGrad) {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = Math.min(0.30, flash * 0.24);
+      ctx.fillStyle = flashGrad;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    /* 5. зерно + виньетка */
+    drawGrain(t);
+    drawVignette();
+  }
+
+  /* =========================================================
+     DELTA TIME: анимация не зависит от FPS
+     simTime += dt  — при 60 Гц и 120 Гц время идёт одинаково,
+     картинка на экране одна и та же.
+     ========================================================= */
+  var simTime = 0;
+  var lastNow = 0;
+
+  function frame(now) {
+    if (!lastNow) { lastNow = now; }
+    var dt = (now - lastNow) / 1000;
+    lastNow = now;
+
+    if (!(dt > 0)) { dt = 0; }
+    if (dt > 0.1) { dt = 0.1; }   /* защита от «замирания» вкладки */
+
+    simTime += dt;
+    render(simTime % LOOP);       /* 10.000 c === 0.000 c */
+
+    requestAnimationFrame(frame);
+  }
+
+  /* =========================================================
+     RESIZE
+     ========================================================= */
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.max(1, Math.floor(window.innerWidth));
+    H = Math.max(1, Math.floor(window.innerHeight));
+
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + "px";
+    canvas.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    /* градиенты зависят от размера — пересоздаём */
+    flashGrad = ctx.createLinearGradient(0, 0, 0, H);
+    flashGrad.addColorStop(0, "rgba(150,192,255,0.95)");
+    flashGrad.addColorStop(0.55, "rgba(110,150,220,0.35)");
+    flashGrad.addColorStop(1, "rgba(40,60,110,0)");
+
+    vignetteGrad = ctx.createRadialGradient(
+      W * 0.5, H * 0.46, Math.min(W, H) * 0.28,
+      W * 0.5, H * 0.46, Math.max(W, H) * 0.78
+    );
+    vignetteGrad.addColorStop(0, "rgba(0,0,0,0)");
+    vignetteGrad.addColorStop(0.62, "rgba(0,0,0,0.28)");
+    vignetteGrad.addColorStop(1, "rgba(0,0,0,0.82)");
+
+    buildCity();
+    buildBeads();
+    buildAirLines();
+    buildGrain();
+  }
+
+  var resizeTimer = 0;
+  window.addEventListener("resize", function () {
+    if (resizeTimer) { clearTimeout(resizeTimer); }
+    resizeTimer = setTimeout(resize, 160);
+  });
+
+  resize();
   requestAnimationFrame(frame);
-}
-
-function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
-  W = Math.max(320, window.innerWidth);
-  H = Math.max(240, window.innerHeight);
-
-  canvas.width = Math.round(W * DPR);
-  canvas.height = Math.round(H * DPR);
-  canvas.style.width = W + 'px';
-  canvas.style.height = H + 'px';
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-
-  buildCity();
-  buildDrops();
-}
-
-window.addEventListener('resize', function () {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(resize, 180);
-});
-
-resize();
-requestAnimationFrame(frame);
+})();
